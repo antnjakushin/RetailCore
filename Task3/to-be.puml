@@ -1,0 +1,111 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+
+title C4 Container Diagram — RetailCore Target Architecture (TO-BE Phase 1: 6-Month Horizon)
+
+' ====================== Акторы ======================
+Person(customer, "Клиент", "Оформляет заказы через сайт/МП, отслеживает статусы")
+Person(support, "Оператор поддержки", "Обрабатывает обращения через обновленную консоль CRM")
+Person(business, "Бизнес-пользователь", "Анализирует отчёты из DWH")
+
+' ====================== Внешние системы ======================
+System_Ext(marketplaces, "Маркетплейсы", "Внешние каналы продаж (Wildberries, Ozon и др.)")
+System_Ext(paymentProviders, "Платёжные провайдеры", "Обработка транзакций эквайринга и СБП")
+System_Ext(deliveryPartners, "Службы доставки", "Курьерские службы и сторонние логистические операторы")
+
+' ====================== Граница системы RetailCore ======================
+System_Boundary(retailcore, "Платформа RetailCore (TO-BE 6-Month Target State)") {
+
+    Container(channels, "Каналы продаж", "React / Native Apps", "Веб-сайт и мобильное приложение для клиентов")
+
+    ' --- Новые Микросервисы (Target Services Phase 1) ---
+    System_Boundary(newServices, "Целевой микросервисный контур (Фаза 1: 0–6 мес)") {
+        Container(omsService, "Order Management Service (OMS)", "Java Spring Boot", "Оркестрация заказов, детерминированный State Machine, Transactional Outbox [NEW]")
+        ContainerDb(omsDb, "OMS PostgreSQL DB", "PostgreSQL", "Изолированное хранилище активных заказов и состояний [NEW]")
+    }
+
+    ' --- Событийно-ориентированная шина ---
+    ContainerQueue(kafka, "Apache Kafka (Event Bus)", "Apache Kafka Cluster", "Центральная шина событий: order-created, status-changed [NEW]")
+
+    ' --- Сохраняемый Java Монолит (Облегченный) ---
+    System_Boundary(monolith, "Java-монолит ядра (Spring / Java 8)") {
+        Container(orderApi, "Checkout / Order API Router", "Java Spring Controller", "Маршрутизация входящих заказов в OMS [MODIFIED]")
+        Container(promoModule, "Pricing & Promo Logic", "Java + PL/SQL", "Расчёт скидок (Вынос в отд. сервис отложен на Фазу 2) [PRESERVED]")
+        Container(deliveryModule, "Delivery Routing", "Java Logic", "Складская маршрутизация и вызовы служб доставки [PRESERVED]")
+    }
+
+    ' --- База данных Oracle ---
+    ContainerDb(oracleDb, "Oracle DB", "Oracle Database", "OLTP архив, PL/SQL legacy_promo_pkg (Вывод из эксплуатации - Фаза 2) [PRESERVED]")
+
+    ' --- Вспомогательные сервисы ---
+    System_Boundary(auxServices, "Вспомогательные сервисы и инструментарий") {
+        Container(dotnetService, ".NET Integration Service", ".NET / C#", "Партнёрские интеграции, подписка на топик order-created в Kafka [MODIFIED]")
+        Container(pythonAnalytics, "Python Analytics / DWH ETL", "Python / Debezium", "Стриминг событий из Kafka в аналитическое хранилище [MODIFIED]")
+        Container(adminTools, "Admin / Support Tools", "Web UI", "Консоль поддержки, работающая через REST API OMS [MODIFIED]")
+    }
+}
+
+' ====================== Связи ======================
+
+' Клиентские и внешние связи
+Rel(customer, channels, "Оформление заказа, просмотр статуса", "HTTPS")
+Rel(channels, orderApi, "Входящие HTTP-запросы", "HTTPS / JSON")
+Rel(marketplaces, orderApi, "Импорт заказов", "HTTPS / REST")
+Rel(support, adminTools, "Разбор претензий и управление заказами", "HTTPS")
+Rel(business, pythonAnalytics, "Формирование BI-отчетов из DWH", "HTTPS / SQL")
+
+' Внутренняя маршрутизация и вызов OMS
+Rel(orderApi, promoModule, "Запрос расчета промо-скидки", "Java In-Memory")
+Rel(orderApi, omsService, "Передача валидированного заказа на создание", "gRPC / REST")
+
+' Взаимодействие OMS
+Rel(omsService, omsDb, "ACID-транзакции заказа и Outbox таблица", "JDBC / PostgreSQL")
+Rel(omsService, kafka, "Публикация событий (OrderCreated, StatusChanged)", "Kafka Producer")
+Rel(omsService, paymentProviders, "Асинхронное/Изолированное создание платёжной сессии", "HTTPS / Resilience4j")
+Rel(omsService, deliveryModule, "Передача сформированного заказа на доставку", "Java In-Memory")
+
+' Связь монолита с Oracle и логистикой
+Rel(promoModule, oracleDb, "Вызов PL/SQL функции legacy_promo_pkg.calculate_discount", "JDBC / Sync")
+Rel(deliveryModule, deliveryPartners, "Вызов API служб доставки", "HTTPS / REST")
+
+' Взаимодействие вспомогательных сервисов через Kafka / REST (Ликвидация staging-таблиц Oracle)
+Rel(kafka, dotnetService, "Подписка на топик order-created", "Kafka Consumer")
+Rel(dotnetService, deliveryPartners, "Передача заказов партнерам", "HTTPS / REST")
+
+Rel(kafka, pythonAnalytics, "Стриминг событий в DWH/ClickHouse", "Kafka Consumer")
+Rel(adminTools, omsService, "Управление статусами и ручные отмены через API OMS", "HTTPS / REST")
+
+' ====================== Аннотации архитектурных изменений (6 месяцев) ======================
+note right of omsService
+  **✔ Цель 6 месяцев (Фаза 1)**
+  - Выделение Order Management Service
+  - Изолированная СУБД PostgreSQL
+  - Защита checkout от сбоев платежей
+end note
+
+note right of kafka
+  **✔ Ликвидация DB-as-a-Queue**
+  - Отказ от таблиц INT_ORDER_EXPORT
+  - Асинхронный обмен с .NET и Analytics
+  - Гарантия доставки Outbox Pattern
+end note
+
+note right of promoModule
+  **⚠ Отложено на Фазу 2 (6–12 мес)**
+  Расчёт промо временно сохранен
+  в монолите и Oracle для снижения
+  риска 6-месячного горизонта
+end note
+
+' ====================== Легенда ======================
+legend right
+  <#00FF00> **[NEW] Новые компоненты Фазы 1 (0–6 мес)** 
+  <#FFFF00> **[MODIFIED] Адаптированные сервисы Фазы 1**
+  <#CCCCCC> **[PRESERVED] Сохраненные компоненты (Перенос на Фазу 2)**
+  <#888888> Стабильность: Изоляция платежей и автоматический State Machine
+  <#888888> Отказоустойчивость: Circuit Breaker на внешних HTTP-вызовах
+endlegend
+
+@enduml

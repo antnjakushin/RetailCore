@@ -1,0 +1,112 @@
+@startuml
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+LAYOUT_WITH_LEGEND()
+
+title C4 Container Diagram — RetailCore Platform (AS-IS)
+
+' ====================== Акторы ======================
+Person(customer, "Клиент", "Оформляет заказы через сайт/МП, отслеживает статусы")
+Person(support, "Оператор поддержки", "Обрабатывает обращения, ищет заказы, вносит ручные правки")
+Person(business, "Бизнес-пользователь", "Анализирует отчёты по продажам и конверсиям")
+
+' ====================== Внешние системы ======================
+System_Ext(marketplaces, "Маркетплейсы", "Внешние каналы продаж (Wildberries, Ozon и др.)")
+System_Ext(paymentProviders, "Платёжные провайдеры", "Обработка транзакций эквайринга и СБП")
+System_Ext(deliveryPartners, "Службы доставки", "Курьерские службы и сторонние логистические операторы")
+
+' ====================== Граница системы RetailCore ======================
+System_Boundary(retailcore, "Платформа RetailCore") {
+
+    Container(channels, "Каналы продаж", "React / Native Apps", "Веб-сайт и мобильное приложение для клиентов")
+
+    ' --- Java Монолит ---
+    System_Boundary(monolith, "Java-монолит ядра (Spring / Java 8)") {
+        Container(orderApi, "Checkout / Order API", "Java Spring Controller", "Принимает запросы на создание заказа от веб-сайта, МП и маркетплейсов [Bottleneck]")
+        Container(orderProcessing, "Order Processing Service", "Java Core Logic", "Оркестрация оформления, расчет цен, выбор маршрутов и статусы [Critical Path]")
+        Container(promoModule, "Pricing & Promo Logic", "Java + PL/SQL", "Расчёт скидок и вызов legacy_promo_pkg в Oracle")
+        Container(statusModule, "Status Management", "Java Logic", "Обновление статусов в таблице ORDERS")
+        Container(deliveryModule, "Delivery Routing", "Java Logic", "Выбор партнерских правил и синхронный вызов служб доставки")
+        Container(batchWorker, "Batch & Retry Worker", "Java Scheduled Jobs", "Фоновая повторная отработка отложенных отгрузок из RETRY_DELIVERY_QUEUE")
+    }
+
+    ' --- База данных ---
+    ContainerDb(oracleDb, "Oracle DB", "Oracle Database", "Единая СУБД: OLTP данные заказов, PL/SQL логика, staging (INT_ORDER_EXPORT) и retry таблицы [Single Point of Failure]")
+
+    ' --- Вспомогательные сервисы и инструментарий ---
+    System_Boundary(auxServices, "Вспомогательные сервисы и инструментарий") {
+        Container(dotnetService, ".NET Integration Service", ".NET / C#", "Партнёрские интеграции, чтение staging-таблиц INT_ORDER_EXPORT")
+        Container(pythonAnalytics, "Python Analytics Jobs", "Python Scripts", "Ночные и периодические ETL-выгрузки данных из СУБД Oracle")
+        Container(adminTools, "Admin / Support Tools", "Web UI", "Внутренний интерфейс поддержки для разбора и корректировки заказов")
+    }
+}
+
+' ====================== Связи ======================
+
+' Клиентские и внешние связи
+Rel(customer, channels, "Оформление заказа, просмотр статуса", "HTTPS")
+Rel(channels, orderApi, "Синхронные HTTP-запросы оформления", "HTTPS / JSON")
+Rel(marketplaces, orderApi, "Импорт заказов и синхронизация", "HTTPS / REST")
+Rel(support, adminTools, "Разбор претензий и ручные правки", "HTTPS")
+Rel(business, oracleDb, "Формирование BI-отчетов", "JDBC / Direct Queries")
+
+' Внутренние связи монолита
+Rel(orderApi, orderProcessing, "Передача команды createOrder", "Java In-Memory")
+Rel(orderProcessing, promoModule, "Расчёт скидок и акций", "Java In-Memory")
+Rel(orderProcessing, deliveryModule, "Выбор маршрута доставки", "Java In-Memory")
+Rel(orderProcessing, statusModule, "Обновление статусов заказа", "Java In-Memory")
+
+' Синхронные вызовы во внешние системы (Hot-path)
+Rel(orderProcessing, paymentProviders, "Синхронный вызов создания платёжной сессии [Bottleneck]", "HTTPS / REST")
+Rel(deliveryModule, deliveryPartners, "Синхронное резервирование тайм-слота доставки [Bottleneck]", "HTTPS / REST")
+
+' Взаимодействие монолита с Oracle СУБД
+Rel(orderProcessing, oracleDb, "CRUD заказов, прямой SQL через LegacySqlExecutor", "JDBC / Sync")
+Rel(promoModule, oracleDb, "Вызов PL/SQL функции legacy_promo_pkg.calculate_discount", "JDBC / Sync")
+Rel(statusModule, oracleDb, "Прямой UPDATE таблицы ORDERS", "JDBC / Sync")
+
+' Фоновые ретраи внутри монолита
+Rel(orderProcessing, oracleDb, "Запись задерживаемых отгрузок в RETRY_DELIVERY_QUEUE", "JDBC Direct Insert")
+Rel(batchWorker, oracleDb, "Периодическое чтение и обработка тасок из RETRY_DELIVERY_QUEUE", "JDBC Poll")
+Rel(batchWorker, deliveryPartners, "Повторный вызов резервирования доставки", "HTTPS / REST")
+
+' Взаимодействие вспомогательных сервисов с Oracle
+Rel(orderProcessing, oracleDb, "Запись в staging-таблицу INT_ORDER_EXPORT", "JDBC Direct Insert")
+Rel(dotnetService, oracleDb, "Чтение INT_ORDER_EXPORT и запись ответов", "ODBC / JDBC Sync")
+Rel(dotnetService, deliveryPartners, "Передача данных партнерам", "HTTPS / SOAP / REST")
+
+Rel(adminTools, oracleDb, "Чтение и ручная корректировка статусов", "JDBC")
+Rel(pythonAnalytics, oracleDb, "Тяжёлые SQL-выборки аналитических данных [Bottleneck]", "JDBC Direct Read")
+
+' ====================== Аннотации проблемных мест ======================
+note right of orderProcessing
+  **⚠ Критический Bottleneck**
+  Единый метод createOrder содержит:
+  - Синхронные HTTP вызовы (Payment & Delivery)
+  - Прямые SQL-инсерты в служебные таблицы
+  - Fallback на PL/SQL хранимые процедуры
+end note
+
+note right of oracleDb
+  **⚠ Single Point of Failure (SPOF)**
+  - Одна инстанция без read-реплик
+  - Совмещение OLTP, staging-таблиц и BI-выгрузок
+  - Использование СУБД как очереди (Database-as-a-Queue)
+end note
+
+note right of pythonAnalytics
+  **⚠ Data Contention**
+  Тяжёлые аналитические запросы
+  вызывают lock contention в СУБД Oracle
+end note
+
+' ====================== Легенда с метриками ======================
+legend right
+  <#FF0000> **Высокий риск падения на пиках (Черная Пятница)** 
+  <#FF7700> **Отсутствие асинхронной изоляции внешних API**
+  <#FF7700> Прямая связь модулей через таблицы СУБД Oracle
+  <#888888> Масштабирование: Ограничено физическим сервером on-premise
+  <#888888> Прозрачность: Отсутствует сквозная трассировка (Observability)
+endlegend
+
+@enduml
